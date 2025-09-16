@@ -5,8 +5,8 @@ import (
 	"fmt"
 	"log"
 	"os"
-	synchronizer "redis-lib/internal"
-	"redis-lib/internal/redisfuncs"
+	synchronizer "redis-lib/pkg"
+	"redis-lib/pkg/redisfuncs"
 	"time"
 
 	"github.com/redis/go-redis/v9"

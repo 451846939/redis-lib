@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"redis-lib/internal/redisfuncs"
+	"redis-lib/pkg/redisfuncs"
 	"strconv"
 	"time"
 

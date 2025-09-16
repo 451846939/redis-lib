@@ -3,7 +3,7 @@ package synchronizer
 import (
 	"context"
 	"os"
-	"redis-lib/internal/redisfuncs"
+	"redis-lib/pkg/redisfuncs"
 	"testing"
 	"time"
 
