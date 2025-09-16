@@ -74,21 +74,29 @@ func DefaultFuncNames() FuncNames { return FuncNames{HashBatchApply: "hash_batch
 type Engine struct {
 	rdb             redis.UniversalClient
 	fn              FuncNames
-	requireSameTag  bool // 要求所有 key 的 {tag} 一致且非空（默认 true）
+	requireSameTag  bool // 要求所有 key 的 {tag} 一致且非空（默认 false，这里交给调用方配置）
 	strictSlotCheck bool // 进一步通过 CLUSTER KEYSLOT 校验同槽（默认 false）
+
+	// 自动重载 Redis Functions（当出现 Function not found 时）
+	autoReload bool
+	loader     Loader
 }
 
 func NewEngine(rdb redis.UniversalClient) *Engine {
 	return &Engine{
 		rdb: rdb,
 		fn:  DefaultFuncNames(),
-		//requireSameTag: true,
 	}
 }
 func (e *Engine) WithFuncNames(fn FuncNames) *Engine { e.fn = fn; return e }
 func (e *Engine) WithRequireSameTag(v bool) *Engine  { e.requireSameTag = v; return e }
 func (e *Engine) WithStrictSlotCheck(v bool) *Engine { e.strictSlotCheck = v; return e }
-func (e *Engine) Redis() redis.UniversalClient       { return e.rdb }
+func (e *Engine) WithAutoReloadUsing(loader Loader) *Engine {
+	e.autoReload = true
+	e.loader = loader
+	return e
+}
+func (e *Engine) Redis() redis.UniversalClient { return e.rdb }
 
 /*********** 请求/返回 ***********/
 
@@ -147,11 +155,8 @@ func (e *Engine) HashBatchApply(ctx context.Context, r BatchRequest) (BatchResul
 		}
 	}
 
-	// 2) 同槽保护：标签/槽位规则
+	// 2) 同槽保护（可选）
 	if e.requireSameTag {
-		// 允许两种合法形态：
-		//   A) 全部都带非空标签，且标签相同
-		//   B) 全部都不带标签
 		var (
 			tag         string
 			haveTagAny  bool
@@ -169,10 +174,8 @@ func (e *Engine) HashBatchApply(ctx context.Context, r BatchRequest) (BatchResul
 			}
 		}
 		if haveTagAny && taggedCount != len(keys) {
-			// 混用“带标签/不带标签”会让同槽不可预期，直接报错
 			return BatchResult{}, fmt.Errorf("mixed tagged and untagged keys; either tag all keys with the same {tag} or none")
 		}
-		// 如果全部不带标签（taggedCount==0），允许继续。
 	}
 
 	// 3) 严格同槽校验（可选）：CLUSTER KEYSLOT
@@ -194,7 +197,7 @@ func (e *Engine) HashBatchApply(ctx context.Context, r BatchRequest) (BatchResul
 	// 4) 为每个 op 解析其 key 的 1-based 下标
 	opIdx := make([]int, len(r.Ops))
 	for i, op := range r.Ops {
-		opIdx[i] = keyToIdx[op.Key] // 一定存在
+		opIdx[i] = keyToIdx[op.Key]
 	}
 
 	// 5) 组 ARGV
@@ -206,11 +209,9 @@ func (e *Engine) HashBatchApply(ctx context.Context, r BatchRequest) (BatchResul
 		bool01(r.StopOnFirst),
 		bool01(r.Diag),
 	)
-
 	for i, op := range r.Ops {
 		argv = append(argv, opIdx[i])
 
-		// steps：negate, groupN, 每组 condN + (op,field,value,type)...
 		argv = append(argv, len(op.Steps))
 		for _, st := range op.Steps {
 			argv = append(argv, bool01(st.Negate))
@@ -222,7 +223,6 @@ func (e *Engine) HashBatchApply(ctx context.Context, r BatchRequest) (BatchResul
 				}
 			}
 		}
-
 		argv = append(argv, len(op.Sets))
 		for _, s := range op.Sets {
 			argv = append(argv, s.Field, s.Value)
@@ -242,15 +242,24 @@ func (e *Engine) HashBatchApply(ctx context.Context, r BatchRequest) (BatchResul
 		argv = append(argv, bool01(op.NoExpire))
 	}
 
-	// 6) FCALL
-	cmd := make([]interface{}, 0, 4+len(keys)+len(argv))
-	cmd = append(cmd, "FCALL", e.fn.HashBatchApply, len(keys))
-	for _, k := range keys {
-		cmd = append(cmd, k)
+	// 6) FCALL 封装（带“function not found”自动重载一次）
+	call := func() (any, error) {
+		cmd := make([]interface{}, 0, 4+len(keys)+len(argv))
+		cmd = append(cmd, "FCALL", e.fn.HashBatchApply, len(keys))
+		for _, k := range keys {
+			cmd = append(cmd, k)
+		}
+		cmd = append(cmd, argv...)
+		return e.rdb.Do(ctx, cmd...).Result()
 	}
-	cmd = append(cmd, argv...)
 
-	raw, err := e.rdb.Do(ctx, cmd...).Result()
+	raw, err := call()
+	if err != nil && e.autoReload && isFuncNotFound(err) {
+		// 尝试重载并重试一次
+		if loadErr := e.loader.EnsureFunctionsLoaded(ctx, e.rdb); loadErr == nil {
+			raw, err = call()
+		}
+	}
 	if err != nil {
 		return BatchResult{}, err
 	}
@@ -323,19 +332,30 @@ func toInt64(v any) int64 {
 	}
 }
 
-// ===== 替换 extractHashTag 实现（去掉正则，按 Redis 算法解析） =====
+// 与 Redis 的标签解析一致：第一个 '{' 与其后第一个 '}'，空内容视为“无标签”
 func extractHashTag(key string) (string, bool) {
 	i := strings.IndexByte(key, '{')
 	if i == -1 {
 		return "", false
 	}
 	j := strings.IndexByte(key[i+1:], '}')
-	if j == -1 {
-		return "", false
-	}
-	if j == 0 {
-		// "{}" 空内容按 Redis 规则等同于无标签
+	if j == -1 || j == 0 {
 		return "", false
 	}
 	return key[i+1 : i+1+j], true
+}
+
+// 兼容多种错误文案，统一判断“函数未找到”
+func isFuncNotFound(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := strings.ToLower(err.Error())
+	return strings.Contains(s, "function not found") ||
+		strings.Contains(s, "no such function") ||
+		strings.Contains(s, "unknown function") ||
+		strings.Contains(s, "library not found") ||
+		strings.Contains(s, "library does not exist") ||
+		strings.Contains(s, "library was not loaded") ||
+		strings.Contains(s, "unknown library")
 }
