@@ -1,6 +1,6 @@
 module github.com/451846939/redis-lib
 
-go 1.24
+go 1.22
 
 require github.com/redis/go-redis/v9 v9.13.0
 
