@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"redis-lib/internal/redisfuncs"
+	"strconv"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -43,7 +44,7 @@ func NewStore(rdb redis.UniversalClient, prefix string) *Store {
 	return &Store{eng: redisfuncs.NewEngine(rdb), RedisPrefix: prefix}
 }
 
-// Upsert: 直接把结构体里非零字段写入（不做版本控制）
+// Upsert：写结构体非零值
 func (s *Store) UpsertPlayerGame(ctx context.Context, pg *PlayerGame, ttl time.Duration) error {
 	if pg == nil {
 		return errors.New("nil PlayerGame")
@@ -61,79 +62,74 @@ func (s *Store) UpsertPlayerGame(ctx context.Context, pg *PlayerGame, ttl time.D
 
 	sets := redisfuncs.SetFromStruct(*pg)
 	_, err := s.eng.HashBatchApply(ctx, redisfuncs.BatchRequest{
-		Keys:    []string{key},
 		TTL:     ttl,
 		TTLMode: redisfuncs.TTLSetNX,
 		Ops: []redisfuncs.BatchOp{{
-			KeyIndex: 1,
-			Sets:     sets,
+			Key:   key,
+			Steps: []redisfuncs.Step{{Groups: [][]redisfuncs.Condition{{}}}}, // 恒真
+			Sets:  sets,
 		}},
 	})
 	return err
 }
 
-// Claim: status==matching 且 claim_id 不存在 → 写入 claim_id；重入（等于自己）允许续期；否则 -1/-2
+// Claim：step1: status==matching（失败→-1）
+// step2: 允许不存在 OR 等于我（OR-group） → 成功则写入 claim_id 与 updated_at
 func (s *Store) ClaimPlayerGame(ctx context.Context, key PGKey, matchID string, ttl time.Duration) (int64, error) {
 	if key.PlayerID == "" || key.GameID == "" || matchID == "" {
 		return 0, errors.New("missing playerId/gameId/matchId")
 	}
 	rkey := playerGameKey(s.RedisPrefix, key.PlayerID, key.GameID)
-	now := time.Now().Unix()
+	nowStr := strconv.FormatInt(time.Now().Unix(), 10)
 
-	// 1) 抢占
+	tClaim := redisfuncs.FieldTag[PlayerGame](func(p *PlayerGame) any { return &p.ClaimID })
+	tUpdated := redisfuncs.FieldTag[PlayerGame](func(p *PlayerGame) any { return &p.UpdatedAt })
+
 	br, err := s.eng.HashBatchApply(ctx, redisfuncs.BatchRequest{
-		Keys:    []string{rkey},
-		TTL:     ttl,
-		TTLMode: redisfuncs.TTLSetNX,
+		TTL:         ttl,
+		TTLMode:     redisfuncs.TTLSetNX,
+		StopOnFirst: true,
+		Diag:        true,
 		Ops: []redisfuncs.BatchOp{{
-			KeyIndex: 1,
-			Conds: []redisfuncs.Condition{
-				redisfuncs.EQ[PlayerGame](func(p *PlayerGame) any { return &p.Status }, StatusMatching),
-				redisfuncs.NEX[PlayerGame](func(p *PlayerGame) any { return &p.ClaimID }),
+			Key: rkey,
+			Steps: []redisfuncs.Step{
+				{ // step1: status==matching
+					Groups: [][]redisfuncs.Condition{
+						{redisfuncs.EQ[PlayerGame](func(p *PlayerGame) any { return &p.Status }, StatusMatching)},
+					},
+				},
+				{ // step2: (NEX claim_id) OR (claim_id == matchID)
+					Groups: [][]redisfuncs.Condition{
+						{redisfuncs.NEX[PlayerGame](func(p *PlayerGame) any { return &p.ClaimID })},
+						{redisfuncs.EQ[PlayerGame](func(p *PlayerGame) any { return &p.ClaimID }, matchID)},
+					},
+				},
 			},
 			Sets: []redisfuncs.FieldValue{
-				redisfuncs.Set[PlayerGame](func(p *PlayerGame) any { return &p.ClaimID }, matchID),
-				redisfuncs.Set[PlayerGame](func(p *PlayerGame) any { return &p.UpdatedAt }, now),
+				{Field: tClaim, Value: matchID}, // 幂等
+				{Field: tUpdated, Value: nowStr},
 			},
 		}},
 	})
 	if err != nil {
 		return 0, err
 	}
-	if len(br.Executed) == 1 && br.Executed[0] {
+	if len(br.Executed) != 1 {
+		return 0, fmt.Errorf("unexpected reply")
+	}
+	if br.Executed[0] {
 		return 1, nil
 	}
-
-	// 2) 重入（自己）
-	br2, err := s.eng.HashBatchApply(ctx, redisfuncs.BatchRequest{
-		Keys:    []string{rkey},
-		TTL:     ttl,
-		TTLMode: redisfuncs.TTLSetNX,
-		Ops: []redisfuncs.BatchOp{{
-			KeyIndex: 1,
-			Conds: []redisfuncs.Condition{
-				redisfuncs.EQ[PlayerGame](func(p *PlayerGame) any { return &p.Status }, StatusMatching),
-				redisfuncs.EQ[PlayerGame](func(p *PlayerGame) any { return &p.ClaimID }, matchID),
-			},
-			Sets: []redisfuncs.FieldValue{
-				redisfuncs.Set[PlayerGame](func(p *PlayerGame) any { return &p.UpdatedAt }, now),
-			},
-		}},
-	})
-	if err != nil {
-		return 0, err
+	// 失败：Diag[0] 是第几步挂了
+	if len(br.Diag) == 1 {
+		switch br.Diag[0] {
+		case 1:
+			return -1, nil // status 不匹配
+		case 2:
+			return -2, nil // 已被别人占
+		}
 	}
-	if len(br2.Executed) == 1 && br2.Executed[0] {
-		return 1, nil
-	}
-
-	// 3) 区分 -1 / -2
-	statusTag := redisfuncs.FieldTag[PlayerGame](func(p *PlayerGame) any { return &p.Status })
-	st, _ := s.eng.Redis().HGet(ctx, rkey, statusTag).Result()
-	if st != StatusMatching {
-		return -1, nil
-	}
-	return -2, nil
+	return 0, nil
 }
 
 func (s *Store) ReleasePlayerClaim(ctx context.Context, key PGKey, matchID string, ttl time.Duration) error {
@@ -143,13 +139,14 @@ func (s *Store) ReleasePlayerClaim(ctx context.Context, key PGKey, matchID strin
 	rkey := playerGameKey(s.RedisPrefix, key.PlayerID, key.GameID)
 
 	_, err := s.eng.HashBatchApply(ctx, redisfuncs.BatchRequest{
-		Keys:    []string{rkey},
 		TTL:     ttl,
 		TTLMode: redisfuncs.TTLSetNX,
 		Ops: []redisfuncs.BatchOp{{
-			KeyIndex: 1,
-			Conds: []redisfuncs.Condition{
-				redisfuncs.EQ[PlayerGame](func(p *PlayerGame) any { return &p.ClaimID }, matchID),
+			Key: rkey,
+			Steps: []redisfuncs.Step{
+				{Groups: [][]redisfuncs.Condition{
+					{redisfuncs.EQ[PlayerGame](func(p *PlayerGame) any { return &p.ClaimID }, matchID)},
+				}},
 			},
 			Dels: []string{
 				redisfuncs.FieldTag[PlayerGame](func(p *PlayerGame) any { return &p.ClaimID }),
@@ -163,11 +160,7 @@ func (s *Store) FinishAndCancel(ctx context.Context, pid string, winner string, 
 	if pid == "" || winner == "" {
 		return nil, errors.New("missing pid/winner")
 	}
-	keys := make([]string, 0, 1+len(cancels))
-	keys = append(keys, playerGameKey(s.RedisPrefix, pid, winner))
-	for _, g := range cancels {
-		keys = append(keys, playerGameKey(s.RedisPrefix, pid, g))
-	}
+
 	now := time.Now().Unix()
 
 	tStatus := redisfuncs.FieldTag[PlayerGame](func(p *PlayerGame) any { return &p.Status })
@@ -175,18 +168,28 @@ func (s *Store) FinishAndCancel(ctx context.Context, pid string, winner string, 
 	tTid := redisfuncs.FieldTag[PlayerGame](func(p *PlayerGame) any { return &p.TicketID })
 
 	ops := make([]redisfuncs.BatchOp, 0, 1+len(cancels))
+	// winner: matching -> finished
 	ops = append(ops, redisfuncs.BatchOp{
-		KeyIndex: 1,
-		Conds:    []redisfuncs.Condition{redisfuncs.EQ[PlayerGame](func(p *PlayerGame) any { return &p.Status }, StatusMatching)},
+		Key: playerGameKey(s.RedisPrefix, pid, winner),
+		Steps: []redisfuncs.Step{
+			{Groups: [][]redisfuncs.Condition{
+				{redisfuncs.EQ[PlayerGame](func(p *PlayerGame) any { return &p.Status }, StatusMatching)},
+			}},
+		},
 		Sets: []redisfuncs.FieldValue{
 			{Field: tStatus, Value: StatusFinished},
 			{Field: tUpdated, Value: fmt.Sprintf("%d", now)},
 		},
 	})
-	for i := range cancels {
+	// cancels: matching -> canceled（并收集 ticket_id）
+	for _, g := range cancels {
 		ops = append(ops, redisfuncs.BatchOp{
-			KeyIndex: 2 + i,
-			Conds:    []redisfuncs.Condition{redisfuncs.EQ[PlayerGame](func(p *PlayerGame) any { return &p.Status }, StatusMatching)},
+			Key: playerGameKey(s.RedisPrefix, pid, g),
+			Steps: []redisfuncs.Step{
+				{Groups: [][]redisfuncs.Condition{
+					{redisfuncs.EQ[PlayerGame](func(p *PlayerGame) any { return &p.Status }, StatusMatching)},
+				}},
+			},
 			Sets: []redisfuncs.FieldValue{
 				{Field: tStatus, Value: StatusCanceled},
 				{Field: tUpdated, Value: fmt.Sprintf("%d", now)},
@@ -196,10 +199,9 @@ func (s *Store) FinishAndCancel(ctx context.Context, pid string, winner string, 
 	}
 
 	br, err := s.eng.HashBatchApply(ctx, redisfuncs.BatchRequest{
-		Keys:    keys,
 		TTL:     ttl,
 		TTLMode: redisfuncs.TTLSetNX,
-		Ops:     ops,
+		Ops:     ops, // 直接给 Key，Engine 自动收集 KEYS 并做同槽校验
 	})
 	if err != nil {
 		return nil, err
