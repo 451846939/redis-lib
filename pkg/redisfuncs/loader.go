@@ -11,7 +11,6 @@ import (
 //go:embed library.lua
 var LibraryLua string
 
-// Loader 只管把 Functions 加载/替换到 Redis 里。
 type Loader struct{}
 
 // Load loads/updates functions atomically (REPLACE) so you can ship new versions safely.
@@ -33,7 +32,6 @@ func (Loader) EnsureFunctionsLoaded(ctx context.Context, uni redis.UniversalClie
 		})
 
 	case *redis.Ring:
-		// 遍历分片：注意要对 shard 调用，而不是 c
 		return c.ForEachShard(ctx, func(ctx context.Context, shard *redis.Client) error {
 			return shard.FunctionLoadReplace(ctx, LibraryLua).Err()
 		})
