@@ -1,4 +1,4 @@
-module redis-lib
+module github.com/451846939/redis-lib
 
 go 1.24
 
