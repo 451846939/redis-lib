@@ -28,7 +28,7 @@ func redisClient(t *testing.T) *redis.Client {
 
 func mustLoad(t *testing.T, rdb *redis.Client) {
 	t.Helper()
-	if err := (Loader{}).Load(context.Background(), rdb); err != nil {
+	if err := NewLoader().Load(context.Background(), rdb); err != nil {
 		t.Fatalf("FUNCTION LOAD: %v", err)
 	}
 }

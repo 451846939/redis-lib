@@ -69,6 +69,13 @@ type FuncNames struct {
 
 func DefaultFuncNames() FuncNames { return FuncNames{HashBatchApply: "hash_batch_apply"} }
 
+type RetryPolicy struct {
+	// MaxAttempts: 总尝试次数（包含首次）。默认 1（不做网络重试）。
+	MaxAttempts int
+	// Backoff: 每次重试前等待（简单固定退避）。默认 0。
+	Backoff time.Duration
+}
+
 /*********** Engine ***********/
 
 type Engine struct {
@@ -80,12 +87,18 @@ type Engine struct {
 	// 自动重载 Redis Functions（当出现 Function not found 时）
 	autoReload bool
 	loader     Loader
+
+	// 通用重试策略（默认不做网络/超时重试；仅用于可幂等场景显式开启）
+	retry RetryPolicy
 }
 
 func NewEngine(rdb redis.UniversalClient) *Engine {
 	return &Engine{
-		rdb: rdb,
-		fn:  DefaultFuncNames(),
+		rdb:        rdb,
+		fn:         DefaultFuncNames(),
+		autoReload: true,
+		loader:     NewLoader(),
+		retry:      RetryPolicy{MaxAttempts: 1},
 	}
 }
 func (e *Engine) WithFuncNames(fn FuncNames) *Engine { e.fn = fn; return e }
@@ -93,7 +106,16 @@ func (e *Engine) WithRequireSameTag(v bool) *Engine  { e.requireSameTag = v; ret
 func (e *Engine) WithStrictSlotCheck(v bool) *Engine { e.strictSlotCheck = v; return e }
 func (e *Engine) WithAutoReloadUsing(loader Loader) *Engine {
 	e.autoReload = true
-	e.loader = loader
+	// 防呆：如果传入的是零值 Loader，则回退到默认 Loader
+	if loader.DefaultLibraries == nil && loader.FS == nil && len(loader.ExtraLibraries) == 0 {
+		e.loader = NewLoader()
+	} else {
+		e.loader = loader
+	}
+	return e
+}
+func (e *Engine) WithRetryPolicy(p RetryPolicy) *Engine {
+	e.retry = p
 	return e
 }
 func (e *Engine) Redis() redis.UniversalClient { return e.rdb }
@@ -127,6 +149,71 @@ type BatchResult struct {
 	Executed  []bool
 	Diag      []int
 	Collected []string
+}
+
+func (e *Engine) buildFCALLCmd(fn string, keys []string, argv []any) []any {
+	cmd := make([]any, 0, 3+len(keys)+len(argv))
+	cmd = append(cmd, "FCALL", fn, len(keys))
+	for _, k := range keys {
+		cmd = append(cmd, k)
+	}
+	cmd = append(cmd, argv...)
+	return cmd
+}
+
+// fcall: 统一封装 FCALL +（可选）函数缺失自动重载。
+// allowNetworkRetry 默认应为 false；只有调用方明确知道该函数幂等/可安全重试时才传 true。
+func (e *Engine) fcall(ctx context.Context, fn string, keys []string, argv []any, allowNetworkRetry bool) (any, error) {
+	cmd := e.buildFCALLCmd(fn, keys, argv)
+
+	attempts := 1
+	if allowNetworkRetry {
+		if e.retry.MaxAttempts > 0 {
+			attempts = e.retry.MaxAttempts
+		} else {
+			attempts = 1
+		}
+	}
+
+	reloaded := false
+	var lastErr error
+
+	for i := 0; i < attempts; i++ {
+		raw, err := e.rdb.Do(ctx, cmd...).Result()
+		if err == nil {
+			return raw, nil
+		}
+		lastErr = err
+
+		// 仅对“函数不存在”做一次自动重载并重试（不受 allowNetworkRetry 影响）
+		if e.autoReload && !reloaded && isFuncNotFound(err) {
+			if loadErr := e.loader.EnsureFunctionsLoaded(ctx, e.rdb); loadErr == nil {
+				reloaded = true
+				// 这里不消耗 attempts（即使 attempts=1 也会再试一次）
+				raw2, err2 := e.rdb.Do(ctx, cmd...).Result()
+				if err2 == nil {
+					return raw2, nil
+				}
+				return nil, err2
+			}
+			// 重载失败：直接返回原始错误
+			return nil, err
+		}
+
+		// 网络/超时等重试（默认关闭）
+		if !allowNetworkRetry || i+1 >= attempts {
+			break
+		}
+		if e.retry.Backoff > 0 {
+			select {
+			case <-time.After(e.retry.Backoff):
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+	}
+
+	return nil, lastErr
 }
 
 func (e *Engine) HashBatchApply(ctx context.Context, r BatchRequest) (BatchResult, error) {
@@ -242,24 +329,7 @@ func (e *Engine) HashBatchApply(ctx context.Context, r BatchRequest) (BatchResul
 		argv = append(argv, bool01(op.NoExpire))
 	}
 
-	// 6) FCALL 封装（带“function not found”自动重载一次）
-	call := func() (any, error) {
-		cmd := make([]interface{}, 0, 4+len(keys)+len(argv))
-		cmd = append(cmd, "FCALL", e.fn.HashBatchApply, len(keys))
-		for _, k := range keys {
-			cmd = append(cmd, k)
-		}
-		cmd = append(cmd, argv...)
-		return e.rdb.Do(ctx, cmd...).Result()
-	}
-
-	raw, err := call()
-	if err != nil && e.autoReload && isFuncNotFound(err) {
-		// 尝试重载并重试一次
-		if loadErr := e.loader.EnsureFunctionsLoaded(ctx, e.rdb); loadErr == nil {
-			raw, err = call()
-		}
-	}
+	raw, err := e.fcall(ctx, e.fn.HashBatchApply, keys, argv, false)
 	if err != nil {
 		return BatchResult{}, err
 	}
